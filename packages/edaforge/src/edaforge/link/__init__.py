@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field, field_validator
 from edaforge.ingest import ROW_COLUMN, ColumnInfo, ParseIssue, is_internal
 
 __all__ = [
+    "MAX_LINK_NAME",
     "KeyPair",
     "LinkError",
     "LinkPreview",
@@ -37,12 +38,14 @@ __all__ = [
     "Table",
     "UnitMismatch",
     "build_link",
+    "combined_name",
     "preview_link",
     "scale_mismatch",
     "suggest_links",
     "unit_hint",
 ]
 
+MAX_LINK_NAME = 160
 SOURCE_COLUMN = "__source__"
 SOURCE_ROW = "__source_row__"
 _KEY_ROLES = {"identifier", "categorical", "datetime"}
@@ -210,6 +213,30 @@ class Table:
 # ---------------------------------------------------------------- names
 
 
+def combined_name(*names: str, limit: int = MAX_LINK_NAME) -> str:
+    parts = [n.strip() for n in names if n and n.strip()]
+    if not parts:
+        return "Combined"
+    full = " + ".join(parts)
+    if len(full) <= limit:
+        return full
+    if len(parts) == 1:
+        return f"{parts[0][: max(1, limit - 1)]}…"[:limit]
+    if len(parts) >= 3:
+        tail = f" + … + {parts[-1]} ({len(parts)} tables)"
+        if len(parts[0]) + len(tail) <= limit:
+            kept = [parts[0]]
+            for part in parts[1:-1]:
+                if len(" + ".join(kept)) + 3 + len(part) + len(tail) > limit:
+                    break
+                kept.append(part)
+            return " + ".join(kept) + tail
+        budget = max(12, (limit - len(f"… + … ({len(parts)} tables)")) // 2)
+        return f"{parts[0][:budget]}… + {parts[-1][:budget]}… ({len(parts)} tables)"[:limit]
+    budget = max(12, (limit - 5) // 2)
+    return f"{parts[0][:budget]}… + {parts[-1][:budget]}…"[:limit]
+
+
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
@@ -274,7 +301,7 @@ def _key_series(frame: pl.DataFrame, column: str, kind: str, grain: str | None) 
             {"day": "1d", "week": "1w", "month": "1mo"}[grain or "day"]
         )
         return series.cast(pl.Date)
-    return series.cast(pl.String).str.strip_chars()
+    return series.str.strip_chars() if series.dtype == pl.String else series.cast(pl.String)
 
 
 def _grain(series: pl.Series) -> Literal["day", "week", "month"]:
@@ -316,7 +343,47 @@ def _uniqueness(series: pl.Series) -> tuple[float, int]:
     return distinct / present.len(), distinct
 
 
-def _candidates(a: Table, b: Table) -> list[_Candidate]:
+def _cached_grain(
+    table: Table, column: str, cache: dict[Any, Any]
+) -> Literal["day", "week", "month"]:
+    key = ("grain", table.id, table.fingerprint, column)
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    val = _grain(table.frame[column])
+    cache[key] = val
+    return val
+
+
+def _cached_key(
+    table: Table, column: str, kind: str, grain: str | None, cache: dict[Any, Any]
+) -> tuple[float, int, pl.DataFrame]:
+    key = ("key", table.id, table.fingerprint, column, kind, grain)
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    present = _key_series(table.frame, column, kind, grain).drop_nulls()
+    n = present.len()
+    if n == 0:
+        val = (0.0, 0, pl.DataFrame({"k": present}))
+    else:
+        distinct = present.unique().to_frame("k")
+        d = distinct.height
+        val = (d / n, d, distinct)
+    cache[key] = val
+    return val
+
+
+def _shared_distinct(da: int, distinct_a: pl.DataFrame, db: int, distinct_b: pl.DataFrame) -> int:
+    if da <= db:
+        return distinct_b.join(distinct_a, on="k", how="semi").height
+    return distinct_a.join(distinct_b, on="k", how="semi").height
+
+
+def _candidates(
+    a: Table, b: Table, cache: dict[Any, Any] | None = None
+) -> list[_Candidate]:
+    memo = cache if cache is not None else {}
     out: list[_Candidate] = []
     infos_a = [(c, kind) for c in a.columns if (kind := _key_kind(c))]
     infos_b = [(c, kind) for c in b.columns if (kind := _key_kind(c))]
@@ -331,27 +398,23 @@ def _candidates(a: Table, b: Table) -> list[_Candidate]:
             grain = None
             if kind_a == "time":
                 grain = max(
-                    _grain(a.frame[ca.name]),
-                    _grain(b.frame[cb.name]),
+                    _cached_grain(a, ca.name, memo),
+                    _cached_grain(b, cb.name, memo),
                     key=["day", "week", "month"].index,
                 )
-            ka = _key_series(a.frame, ca.name, kind_a, grain)
-            kb = _key_series(b.frame, cb.name, kind_a, grain)
-            ua, da = _uniqueness(ka)
-            ub, db = _uniqueness(kb)
+            ua, da, distinct_a = _cached_key(a, ca.name, kind_a, grain, memo)
+            ub, db, distinct_b = _cached_key(b, cb.name, kind_a, grain, memo)
             if da == 0 or db == 0:
                 continue
-            distinct_a = ka.drop_nulls().unique()
-            distinct_b = kb.drop_nulls().unique()
-            shared = int(distinct_a.is_in(distinct_b.implode()).sum())
-            if shared == 0:
-                continue
-            ol, orr = shared / da, shared / db
             small = min(da, db)
             if small < 10 and not (name_score == 1.0 and max(ua, ub) >= 0.999):
                 continue  # tiny value sets (yes/no, 1..5) overlap by construction
-            if kind_a == "time" and min(da, db) < 5:
+            if kind_a == "time" and small < 5:
                 continue
+            shared = _shared_distinct(da, distinct_a, db, distinct_b)
+            if shared == 0:
+                continue
+            ol, orr = shared / da, shared / db
             overlap = max(ol, orr)
             key_quality = 1.0 if max(ua, ub) >= 0.999 else 0.35
             score = 0.55 * overlap + 0.25 * name_score + 0.20 * key_quality
@@ -429,9 +492,9 @@ def _append_suggestion(a: Table, b: Table) -> LinkSuggestion | None:
             )
     ids = [c for c in shared if cols_a[c].role == "identifier"]
     for column in ids[:2]:
-        va = a.frame[column].drop_nulls().cast(pl.String).unique()
-        vb = b.frame[column].drop_nulls().cast(pl.String).unique()
-        both = int(va.is_in(vb.implode()).sum())
+        va = a.frame[column].drop_nulls().cast(pl.String).unique().to_frame("k")
+        vb = b.frame[column].drop_nulls().cast(pl.String).unique().to_frame("k")
+        both = _shared_distinct(va.height, va, vb.height, vb)
         if both:
             warnings.append(
                 f"{both:,} values of {column} appear in both files; appending could "
@@ -440,7 +503,7 @@ def _append_suggestion(a: Table, b: Table) -> LinkSuggestion | None:
         else:
             reasons.append(f"no {column} value appears in both files (no double counting)")
     confidence = round(0.6 * jaccard + 0.4 * compat, 3)
-    spec = LinkSpec(kind="append", left=a.id, right=b.id, name=f"{a.name} + {b.name}")
+    spec = LinkSpec(kind="append", left=a.id, right=b.id, name=combined_name(a.name, b.name))
     return LinkSuggestion(
         id="",
         kind="append",
@@ -464,8 +527,10 @@ def _family(dtype: str) -> str:
     )
 
 
-def _join_suggestion(a: Table, b: Table) -> LinkSuggestion | None:
-    candidates = _candidates(a, b)
+def _join_suggestion(
+    a: Table, b: Table, cache: dict[Any, Any] | None = None
+) -> LinkSuggestion | None:
+    candidates = _candidates(a, b, cache)
     if not candidates:
         return None
     best = candidates[0]
@@ -536,7 +601,7 @@ def _join_suggestion(a: Table, b: Table) -> LinkSuggestion | None:
         how="left",
         right_mode=mode,
         time_grain=k0.grain if kind == "time_aligned" else None,  # pyright: ignore[reportArgumentType]
-        name=f"{left.name} + {right.name}",
+        name=combined_name(left.name, right.name),
     )
     return LinkSuggestion(
         id="",
@@ -610,9 +675,12 @@ def _composite(
 
 
 def suggest_links(
-    tables: Sequence[Table], ancestry: Mapping[str, set[str]]
+    tables: Sequence[Table],
+    ancestry: Mapping[str, set[str]],
+    cache: dict[Any, Any] | None = None,
 ) -> list[LinkSuggestion]:
     """Suggestions for every pair of tables that are not built from one another."""
+    memo = cache if cache is not None else {}
     suggestions: list[LinkSuggestion] = []
     for i, a in enumerate(tables):
         for b in tables[i + 1 :]:
@@ -624,7 +692,7 @@ def suggest_links(
             append = _append_suggestion(a, b)
             if append is not None:
                 found.append(append)
-            join = _join_suggestion(a, b)
+            join = _join_suggestion(a, b, memo)
             if join is not None:
                 found.append(join)
             if not found:

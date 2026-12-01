@@ -195,3 +195,47 @@ def test_scope_reports_files_that_do_not_connect(client: TestClient) -> None:
         f"/api/projects/{pid}/scope/plan", json={"dataset_ids": list(ids.values())}
     ).json()
     assert [u["table"] for u in plan["unconnected"]] == ["other.csv"]
+
+
+def test_scope_caps_combined_link_names_across_many_long_table_names(client: TestClient) -> None:
+    files: dict[str, pl.DataFrame] = {
+        "OrderLineItems_Enterprise_Warehouse_Export.csv": pl.DataFrame(
+            {
+                "order_id": [f"o{i}" for i in range(60)],
+                "cust_id": [f"c{i % 20}" for i in range(60)],
+                "prod_id": [f"p{i % 15}" for i in range(60)],
+                "terr_id": [f"t{i % 12}" for i in range(60)],
+                "res_id": [f"r{i % 12}" for i in range(60)],
+                "promo_id": [f"m{i % 12}" for i in range(60)],
+                "amount": [float(i) for i in range(60)],
+            }
+        ),
+        "Customers_Global_Directory_Master_Reference.csv": pl.DataFrame(
+            {"cust_id": [f"c{i}" for i in range(20)], "segment": ["A", "B"] * 10}
+        ),
+        "Products_Catalog_Attributes_Dimension_Table.csv": pl.DataFrame(
+            {
+                "prod_id": [f"p{i}" for i in range(15)],
+                "category": [f"cat{i % 3}" for i in range(15)],
+            }
+        ),
+        "Sales_Territories_Regional_Hierarchy_Lookup.csv": pl.DataFrame(
+            {"terr_id": [f"t{i}" for i in range(12)], "region": [f"reg{i % 4}" for i in range(12)]}
+        ),
+        "Authorized_Resellers_Partner_Network_Table.csv": pl.DataFrame(
+            {"res_id": [f"r{i}" for i in range(12)], "tier": ["gold", "silver"] * 6}
+        ),
+        "Marketing_Promotions_Campaign_Schedule_Dim.csv": pl.DataFrame(
+            {"promo_id": [f"m{i}" for i in range(12)], "channel": ["web", "store"] * 6}
+        ),
+    }
+    pid, ids = _setup(client, files)
+    scope = list(ids.values())
+    sp = client.post(f"/api/projects/{pid}/scope/plan", json={"dataset_ids": scope})
+    assert sp.status_code == 200
+    body = sp.json()
+    assert len(body["steps"]) == 5
+    assert len(body["result_name"]) <= 160
+    assert all(len(s["spec"]["name"]) <= 160 for s in body["steps"])
+    assert client.post(f"/api/projects/{pid}/runs/plan", json={"scope": scope}).status_code == 200
+

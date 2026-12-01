@@ -16,7 +16,7 @@ acknowledgement the user did not give.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,7 +28,10 @@ from edaforge.link import (
     LinkSpec,
     LinkSuggestion,
     Table,
+    _append_suggestion,
+    _join_suggestion,
     build_link,
+    combined_name,
     suggest_links,
 )
 
@@ -107,8 +110,9 @@ def _orient(s: LinkSuggestion, base: str) -> LinkSpec:
     )
 
 
-def _relations(tables: Sequence[Table]) -> list[dict[str, Any]]:
-    names = {t.id: t.name for t in tables}
+def _relations(
+    suggestions: Sequence[LinkSuggestion], names: Mapping[str, str]
+) -> list[dict[str, Any]]:
     return [
         {
             "left": names[s.left],
@@ -120,23 +124,30 @@ def _relations(tables: Sequence[Table]) -> list[dict[str, Any]]:
             "reasons": s.reasons[:3],
             "warnings": s.warnings[:3],
         }
-        for s in suggest_links(tables, {})
+        for s in suggestions
     ]
 
 
 def _chain(
-    tables: list[Table], make_id: Callable[[int], str]
+    tables: list[Table],
+    make_id: Callable[[int], str],
+    initial: list[LinkSuggestion],
+    cache: dict[Any, Any],
 ) -> tuple[_Built | None, list[dict[str, str]]]:
     pool = list(tables)
     unconnected: list[dict[str, str]] = []
     steps: list[tuple[ScopeStep, BuiltLink]] = []
+    parts: dict[str, list[str]] = {t.id: [t.name] for t in tables}
     counter = 0
 
     def run(spec: LinkSpec, s: LinkSuggestion, left: Table, right: Table) -> Table:
         nonlocal counter
+        merged_parts = parts[left.id] + parts[right.id]
+        name = combined_name(*merged_parts)
+        if spec.name != name:
+            spec = spec.model_copy(update={"name": name})
         built = build_link(spec, left, right)
         counter += 1
-        name = spec.name if spec.kind == "append" and spec.name else f"{left.name} + {right.name}"
         p = built.preview
         step = ScopeStep(
             spec=spec,
@@ -155,34 +166,59 @@ def _chain(
             result_name=name,
         )
         steps.append((step, built))
-        return Table(
-            id=make_id(counter),
+        new_id = make_id(counter)
+        new_table = Table(
+            id=new_id,
             name=name,
             frame=built.frame,
             columns=built.columns,
             fingerprint=built.fingerprint,
             sources=(left.id, right.id),
         )
+        parts[new_id] = merged_parts
+        if spec.kind != "append" and spec.how == "left" and p.row_multiplication == 1.0:
+            for key, val in list(cache.items()):
+                if key[0] == "grain" and key[1] == left.id and key[2] == left.fingerprint:
+                    cache[("grain", new_id, built.fingerprint, key[3])] = val
+                elif key[0] == "key" and key[1] == left.id and key[2] == left.fingerprint:
+                    cache[("key", new_id, built.fingerprint, key[3], key[4], key[5])] = val
+        return new_table
 
     # 1. Appends: stack files with the same columns.
+    append_pool = [s for s in initial if s.kind == "append"]
     while len(pool) > 1:
-        s = _best(suggest_links(pool, {}), {"append"})
+        s = _best(append_pool, {"append"})
         if s is None:
             break
         by = {t.id: t for t in pool}
         left, right = by[s.left], by[s.right]
         merged = run(_spec(s), s, left, right)
         pool = [t for t in pool if t.id not in {left.id, right.id}] + [merged]
+        append_pool = [x for x in append_pool if not ({x.left, x.right} & {left.id, right.id})]
+        for other in pool[:-1]:
+            cand = _append_suggestion(other, merged)
+            if cand is not None:
+                append_pool.append(cand)
     if not pool:
         return None, unconnected
     # 2. Joins onto the most detailed table.
     base = max(pool, key=lambda t: t.frame.height)
     rest = [t for t in pool if t.id != base.id]
+    initial_ids = {t.id for t in tables}
     progress = True
     while rest and progress:
         progress = False
         found = [
-            (t, _best(suggest_links([base, t], {}), {"join", "time_aligned"}, base.id))
+            (
+                t,
+                _best(
+                    [s for s in initial if {s.left, s.right} == {base.id, t.id}]
+                    if base.id in initial_ids and t.id in initial_ids
+                    else ([x] if (x := _join_suggestion(base, t, cache)) is not None else []),
+                    {"join", "time_aligned"},
+                    base.id,
+                ),
+            )
             for t in rest
         ]
         found = [(t, s) for t, s in found if s is not None]
@@ -212,11 +248,13 @@ def plan_scope(tables: list[Table]) -> tuple[ScopePlan, _Built | None]:
     if not tables:
         msg = "Choose at least one table."
         raise LinkError(msg)
-    built, unconnected = _chain(tables, lambda k: f"scope-{k}")
+    cache: dict[Any, Any] = {}
+    initial = suggest_links(tables, {}, cache) if len(tables) > 1 else []
+    built, unconnected = _chain(tables, lambda k: f"scope-{k}", initial, cache)
     plan = ScopePlan(
         tables=[t.name for t in tables],
         unconnected=unconnected,
-        relations=_relations(tables) if len(tables) > 1 else [],
+        relations=_relations(initial, {t.id: t.name for t in tables}) if initial else [],
     )
     if built is not None:
         plan.steps = [s for s, _ in built.steps]

@@ -322,6 +322,39 @@ def _payload(request: Request, project_id: str, run_id: str) -> dict[str, Any]:
     return manager(request).payloads.get(path)
 
 
+class _ScopeCache:
+    def __init__(self, max_entries: int = 4) -> None:
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[Any, tuple[Any, Any]] = OrderedDict()
+        self._inflight: dict[Any, threading.Lock] = {}
+        self._max_entries = max_entries
+
+    def get_or_compute(self, key: Any, compute: Any) -> tuple[Any, Any]:
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None:
+                self._entries.move_to_end(key)
+                return hit[0].model_copy(deep=True), hit[1]
+            key_lock = self._inflight.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._lock:
+                hit = self._entries.get(key)
+                if hit is not None:
+                    self._entries.move_to_end(key)
+                    return hit[0].model_copy(deep=True), hit[1]
+            try:
+                plan, built = compute()
+            finally:
+                with self._lock:
+                    self._inflight.pop(key, None)
+            with self._lock:
+                self._entries[key] = (plan, built)
+                self._entries.move_to_end(key)
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
+                return plan.model_copy(deep=True), built
+
+
 def _scope_tables(store: ProjectStore, project: Any, ids: list[str]) -> list[Any]:
     from edaforge.server.routes_links import table_for
 
@@ -330,36 +363,58 @@ def _scope_tables(store: ProjectStore, project: Any, ids: list[str]) -> list[Any
     return [table_for(store, project, i) for i in ids]
 
 
+def _cached_scope(request: Request, project_id: str, tables: list[Any]) -> tuple[Any, Any]:
+    from edaforge.link.scope import plan_scope
+
+    app = request.app
+    if not hasattr(app.state, "scope_cache"):
+        app.state.scope_cache = _ScopeCache()
+    key = (
+        project_id,
+        tuple(
+            (t.id, t.fingerprint, tuple((c.name, c.role, c.pii) for c in t.columns))
+            for t in tables
+        ),
+    )
+    return app.state.scope_cache.get_or_compute(key, lambda: plan_scope(tables))
+
+
 @router.post("/projects/{project_id}/scope/plan")
 def scope_plan(request: Request, project_id: str, body: dict[str, list[str]]) -> dict[str, Any]:
     """How the chosen tables would be connected, previewed step by step. Nothing is stored."""
     from edaforge.link import LinkError
-    from edaforge.link.scope import plan_scope
 
     store = _store(request)
     project = store.get(project_id)
     try:
-        result, _ = plan_scope(_scope_tables(store, project, body.get("dataset_ids", [])))
+        result, _ = _cached_scope(
+            request, project_id, _scope_tables(store, project, body.get("dataset_ids", []))
+        )
     except LinkError as exc:
         raise HTTPException(422, str(exc)) from exc
     return result.model_dump(mode="json")
 
 
-def _materialize(store: ProjectStore, project_id: str, settings: RunSettings) -> RunSettings:
+def _materialize(
+    request: Request, store: ProjectStore, project_id: str, settings: RunSettings
+) -> RunSettings:
     """Build (or reuse) the combined tables of a multi-table scope.
 
     Returns the settings for the result.
     """
     from edaforge.link import LinkError
-    from edaforge.link.scope import build_scope
     from edaforge.server.store import LinkMeta
 
     with store.lock(project_id):
         project = store.get(project_id)
         try:
-            plan, built = build_scope(
-                _scope_tables(store, project, settings.scope), acknowledged=settings.acknowledged
+            plan, built = _cached_scope(
+                request, project_id, _scope_tables(store, project, settings.scope)
             )
+            if plan.requires_ack and not settings.acknowledged:
+                reasons = "; ".join(r for s in plan.steps for r in s.ack_reasons)
+                msg = f"Confirm that you have reviewed this: {reasons}."
+                raise LinkError(msg)
         except LinkError as exc:
             raise HTTPException(409 if "Confirm" in str(exc) else 422, str(exc)) from exc
         if built is None or not built.steps:
@@ -422,7 +477,6 @@ def _materialize(store: ProjectStore, project_id: str, settings: RunSettings) ->
 @router.post("/projects/{project_id}/runs/plan")
 def plan(request: Request, project_id: str, settings: RunSettings) -> dict[str, Any]:
     from edaforge.link import LinkError
-    from edaforge.link.scope import plan_scope
 
     store = _store(request)
     project = store.get(project_id)
@@ -430,7 +484,9 @@ def plan(request: Request, project_id: str, settings: RunSettings) -> dict[str, 
     try:
         if len(settings.scope) > 1:
             try:
-                scope, built = plan_scope(_scope_tables(store, project, settings.scope))
+                scope, built = _cached_scope(
+                    request, project_id, _scope_tables(store, project, settings.scope)
+                )
             except LinkError as exc:
                 raise HTTPException(422, str(exc)) from exc
             if built is None or not built.steps:
@@ -455,7 +511,7 @@ def plan(request: Request, project_id: str, settings: RunSettings) -> dict[str, 
 @router.post("/projects/{project_id}/runs", status_code=201)
 def start(request: Request, project_id: str, settings: RunSettings) -> dict[str, Any]:
     if len(settings.scope) > 1:
-        settings = _materialize(_store(request), project_id, settings)
+        settings = _materialize(request, _store(request), project_id, settings)
     elif settings.scope:
         settings = settings.model_copy(update={"dataset_id": settings.scope[0]})
     try:

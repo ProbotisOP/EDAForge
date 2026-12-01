@@ -14,6 +14,7 @@ from edaforge.link import (
     LinkSuggestion,
     Table,
     build_link,
+    combined_name,
     suggest_links,
 )
 from edaforge.server.store import LinkMeta, Project, ProjectStore, new_id, now
@@ -123,7 +124,7 @@ def confirm(request: Request, project_id: str, body: ConfirmIn) -> dict[str, Any
             )
             raise HTTPException(409, f"Confirm that you have reviewed this: {reasons}.")
         link_id = new_id("l")
-        name = spec.name or f"{left.name} + {right.name}"
+        name = spec.name or combined_name(left.name, right.name)
         dataset = store.add_combined(
             project,
             name=name,

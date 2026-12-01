@@ -510,6 +510,9 @@ export function RunPage() {
   const [error, setError] = useState<unknown>(null);
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [progress, setProgress] = useState<Record<string, Progress>>({});
+  const [stage, setStage] = useState("Preparing");
+  const [candidateCount, setCandidateCount] = useState(0);
+  const [findingCount, setFindingCount] = useState(0);
   const [cancelling, setCancelling] = useState(false);
   const started = useRef(Date.now());
 
@@ -520,6 +523,9 @@ export function RunPage() {
     setView(null);
     setEvents([]);
     setProgress({});
+    setStage("Preparing");
+    setCandidateCount(0);
+    setFindingCount(0);
     started.current = Date.now();
     load();
   }, [load]);
@@ -532,6 +538,24 @@ export function RunPage() {
       runId,
       (e) => {
         setEvents((list) => [...list.slice(-199), e]);
+        if (e.kind === "candidate") setCandidateCount((n) => n + 1);
+        if (e.kind === "finding") setFindingCount((n) => n + 1);
+        if (e.kind === "pipeline_finished") {
+          setStage("Building the Insight Feed");
+        } else if (
+          e.message === "screening finished" ||
+          e.stage === "confirmation" ||
+          e.stage === "cross_fit"
+        ) {
+          setStage((s) =>
+            s === "Building the Insight Feed" ? s : "Checking candidates on data the search did not see",
+          );
+        } else if (
+          e.kind === "pipeline_started" ||
+          (e.kind === "progress" && typeof e.data.analyzer === "string")
+        ) {
+          setStage((s) => (s === "Preparing" ? "Screening" : s));
+        }
         if (e.kind === "progress" && typeof e.data.analyzer === "string") {
           const d = e.data as { analyzer: string; label: string; done: number; total: number; pass: string };
           setProgress((p) => ({ ...p, [d.analyzer]: { label: d.label, done: d.done, total: d.total, pass: d.pass } }));
@@ -614,15 +638,6 @@ export function RunPage() {
   );
 
   if (running) {
-    const candidates = events.filter((e) => e.kind === "candidate").length;
-    const findings = events.filter((e) => e.kind === "finding").length;
-    const stage = events.some((e) => e.kind === "pipeline_finished")
-      ? "Building the Insight Feed"
-      : events.some((e) => e.message === "screening finished" || e.stage === "confirmation" || e.stage === "cross_fit")
-        ? "Checking candidates on data the search did not see"
-        : events.some((e) => e.kind === "pipeline_started")
-          ? "Screening"
-          : "Preparing";
     return (
       <>
         <Header action={headerAction} />
@@ -634,8 +649,8 @@ export function RunPage() {
                 <div>
                   <h2>{stage}…</h2>
                   <div className="muted small tabular-nums">
-                    {String(view.dataset.name)} · started {fmtDate(run.created_at)} · {candidates} candidates
-                    {findings ? ` · ${findings} graded` : ""}
+                    {String(view.dataset.name)} · started {fmtDate(run.created_at)} · {candidateCount} candidates
+                    {findingCount ? ` · ${findingCount} graded` : ""}
                   </div>
                 </div>
               </div>

@@ -67,6 +67,21 @@ _MIN_N = 30
 # Small tables (SMALL_MIN_N to _MIN_N rows): only permutation tests, whose null distribution is
 # exact at any size; the kernel's small-sample mode marks every finding exploratory (grade <= D).
 SMALL_MIN_N = 8
+_BOOT_CAP = 4_000
+_PERM_CAP = 4_000
+
+
+def _cap_groups(arrays: list[FloatArray], min_cell: int, cap: int = _BOOT_CAP) -> list[FloatArray]:
+    total = sum(a.size for a in arrays)
+    if total <= cap:
+        return arrays
+    floor = max(2, min_cell)
+    return [
+        a
+        if (m := max(floor, round(a.size * cap / total))) >= a.size
+        else a[np.linspace(0, a.size - 1, m).astype(int)]
+        for a in arrays
+    ]
 
 
 def _rank_r2_draw(
@@ -254,14 +269,24 @@ class NumericPairs(BaseAnalyzer):
         if rows.height < _MIN_N:
             # Too few rows for a flexible curve: test the monotone (rank) association instead.
             observed, r2_yx, r2_xy = rho * rho, rho * rho, rho * rho
+            obs_perm, deff_perm = observed, deff
             draw = _rank_r2_draw(x, y)
         else:
             observed, r2_yx, r2_xy = spline_r2_pair(x, y)
-            draw = spline_r2_draw(x, y)
+            if x.size > _PERM_CAP:
+                idx = np.linspace(0, x.size - 1, _PERM_CAP).astype(int)
+                xs, ys = x[idx], y[idx]
+                u_sub = unit.subset(idx)
+                obs_perm = spline_r2_pair(xs, ys)[0]
+                deff_perm = u_sub.deff(u_sub.side_icc(x_name, xs), u_sub.side_icc(y_name, ys))
+                draw = spline_r2_draw(xs, ys)
+            else:
+                obs_perm, deff_perm = observed, deff
+                draw = spline_r2_draw(x, y)
         # R² behaves like chi-square / n; with repeated rows its null spread grows by the design
         # effect, so the observed value is deflated before comparing it with row permutations.
         result = ctx.ledger.permutation_test(
-            hid, observed=observed / deff, draw=draw, n_obs=rows.height
+            hid, observed=obs_perm / deff_perm, draw=draw, n_obs=rows.height
         )
         return [
             Candidate(
@@ -329,7 +354,11 @@ class NumericPairs(BaseAnalyzer):
         n_eff = _n_eff(n, deff)
         rho, _ = spearman(x, y)
         rho_lo, rho_hi = bonett_wright_ci(rho, n_eff)
-        r = float(np.corrcoef(x, y)[0, 1]) if n > 2 else 0.0
+        r = (
+            float(np.corrcoef(x, y)[0, 1])
+            if n > 2 and float(x.std()) > 0 and float(y.std()) > 0
+            else 0.0
+        )
         r_lo, r_hi = fisher_ci(r, n_eff)
         q05, q95 = (float(v) for v in np.quantile(x, [0.05, 0.95]))
         grid = np.linspace(q05, q95, 60) if q95 > q05 else np.array([q05])
@@ -453,9 +482,19 @@ class NumericPairs(BaseAnalyzer):
         x = rows[x_name].cast(pl.Float64).to_numpy()
         y = rows[y_name].cast(pl.Float64).to_numpy()
         observed = spline_r2_pair(x, y)[0]
-        deff_c = unit.deff(unit.side_icc(x_name, x), unit.side_icc(y_name, y))
+        if x.size > _PERM_CAP:
+            idx = np.linspace(0, x.size - 1, _PERM_CAP).astype(int)
+            xs_p, ys_p = x[idx], y[idx]
+            u_sub = unit.subset(idx)
+            obs_perm = spline_r2_pair(xs_p, ys_p)[0]
+            deff_c = u_sub.deff(u_sub.side_icc(x_name, xs_p), u_sub.side_icc(y_name, ys_p))
+            draw = spline_r2_draw(xs_p, ys_p)
+        else:
+            obs_perm = observed
+            deff_c = unit.deff(unit.side_icc(x_name, x), unit.side_icc(y_name, y))
+            draw = spline_r2_draw(x, y)
         result = ctx.ledger.permutation_test(
-            hid, observed=observed / deff_c, draw=spline_r2_draw(x, y), n_obs=x.size
+            hid, observed=obs_perm / deff_c, draw=draw, n_obs=x.size
         )
         effect, facts, _secondary, arrays = self._measure(
             cand, sealed, ctx, "confirm", register_shape=True
@@ -886,44 +925,50 @@ class GroupDifferences(BaseAnalyzer):
             "target_is_group": self.spec.target == g,
         }
         suffix = f", widened ×√{deff:.2f} for repeated {grouped.unit.entity}" if deff > 1.0 else ""
+        boot_n = min(resamples, 500 if purpose == "refine" else 1000)
         if len(arrays) == 2:
             a, b = arrays[bottom], arrays[top]
+            cap_a, cap_b = _cap_groups([a, b], self.spec.min_cell)
+            capped_two = a.size + b.size > _BOOT_CAP
+            d_est = _cohen_d(a, b)
             d_ci = ctx.ledger.bootstrap(
                 purpose=f"{purpose}:{cand.key}:cohen_d",
-                samples=[a, b],
+                samples=[cap_a, cap_b],
                 statistic=_cohen_d,
                 batch_statistic=_batch_cohen_d,
-                n_resamples=resamples,
+                n_resamples=boot_n if capped_two else resamples,
                 level=level,
+                method="percentile" if capped_two else "bca",
             )
-            d_lo, d_hi = widen(d_ci.estimate, d_ci.low, d_ci.high, deff)
-            codes_a, codes_b, k = _order_codes(a, b)
+            d_lo, d_hi = widen(d_est, d_ci.low, d_ci.high, deff)
+            c_est = _cliffs_delta(a, b)
+            codes_a, codes_b, k = _order_codes(cap_a, cap_b)
             c_ci = ctx.ledger.bootstrap(
                 purpose=f"{purpose}:{cand.key}:cliffs_delta",
                 samples=[codes_a, codes_b],
                 statistic=_cliffs_delta,
                 batch_statistic=_batch_cliffs_delta(k),
-                n_resamples=min(resamples, 2000),
+                n_resamples=boot_n if capped_two else min(resamples, 2000),
                 level=level,
                 method="percentile",
             )
-            c_lo, c_hi = widen(c_ci.estimate, c_ci.low, c_ci.high, deff)
-            c_lo = None if c_lo is None else max(-1.0, c_lo)
-            c_hi = None if c_hi is None else min(1.0, c_hi)
+            c_lo, c_hi = widen(c_est, c_ci.low, c_ci.high, deff)
+            c_lo = None if c_lo is None else min(1.0, max(-1.0, c_lo))
+            c_hi = None if c_hi is None else min(1.0, max(-1.0, c_hi))
             facts.update(
                 {
-                    "cohen_d": d_ci.estimate,
+                    "cohen_d": d_est,
                     "cohen_d_low": d_lo,
                     "cohen_d_high": d_hi,
-                    "cliffs_delta": c_ci.estimate,
+                    "cliffs_delta": c_est,
                     "cliffs_low": c_lo,
                     "cliffs_high": c_hi,
-                    "prob_superiority": (c_ci.estimate + 1.0) / 2.0,
+                    "prob_superiority": (c_est + 1.0) / 2.0,
                 }
             )
             effect = Effect(
                 measure="cliffs_delta",
-                estimate=c_ci.estimate,
+                estimate=c_est,
                 ci_low=c_lo,
                 ci_high=c_hi,
                 ci_level=level,
@@ -931,23 +976,20 @@ class GroupDifferences(BaseAnalyzer):
                 split=ctx.split,
             )
         else:
-            capped = [
-                a if a.size <= 4000 else a[np.linspace(0, a.size - 1, 4000).astype(int)]
-                for a in arrays
-            ]
+            capped = _cap_groups(arrays, self.spec.min_cell)
             e_ci = ctx.ledger.bootstrap(
                 purpose=f"{purpose}:{cand.key}:epsilon2",
                 samples=capped,
                 statistic=_epsilon2,
                 batch_statistic=_batch_epsilon2,
-                n_resamples=min(resamples, 1000),
+                n_resamples=boot_n,
                 level=level,
                 method="percentile",
             )
             e2 = _epsilon2(*arrays)
             e_lo, e_hi = widen(e2, e_ci.low, e_ci.high, deff)
-            e_lo = None if e_lo is None else max(0.0, e_lo)
-            e_hi = None if e_hi is None else min(1.0, e_hi)
+            e_lo = None if e_lo is None else min(1.0, max(0.0, e_lo))
+            e_hi = None if e_hi is None else min(1.0, max(0.0, e_hi))
             facts.update({"epsilon2": e2, "epsilon2_low": e_lo, "epsilon2_high": e_hi})
             effect = Effect(
                 measure="epsilon_squared",
@@ -1096,10 +1138,9 @@ def _group_specs(arrays: list[FloatArray], deff: float = 1.0) -> list[dict[str, 
 
 
 def _codes(series: pl.Series) -> tuple[np.ndarray[Any, np.dtype[np.int64]], list[str]]:
-    values = series.cast(pl.String)
-    levels = sorted(str(v) for v in values.unique().to_list())
-    index = {v: i for i, v in enumerate(levels)}
-    return np.array([index[str(v)] for v in values.to_list()], dtype=np.int64), levels
+    arr = series.cast(pl.String).to_numpy()
+    levels_arr, inv = np.unique(arr, return_inverse=True)
+    return inv.astype(np.int64), [str(v) for v in levels_arr.tolist()]
 
 
 def _chi2(
@@ -1112,17 +1153,41 @@ def _chi2(
         return float(np.nansum(cells))
 
 
-def _cramers_v_idx(
-    a: np.ndarray[Any, np.dtype[np.int64]], b: np.ndarray[Any, np.dtype[np.int64]], ka: int, kb: int
-) -> Any:
-    n = a.size
+def _cramers_v_cells(
+    ka: int, kb: int
+) -> tuple[Callable[[FloatArray], float], Callable[[FloatArray], FloatArray]]:
+    m = ka * kb
+    denom_scale = max(min(ka, kb) - 1, 1)
 
-    def stat(idx: FloatArray) -> float:
-        i = idx.astype(np.int64)
-        chi = _chi2(a[i], b[i], ka, kb)
-        return math.sqrt(chi / (n * max(min(ka, kb) - 1, 1)))
+    def stat(cells: FloatArray) -> float:
+        n = cells.size
+        if n == 0:
+            return 0.0
+        table = np.bincount(cells.astype(np.int64), minlength=m).reshape(ka, kb).astype(float)
+        expected = table.sum(1, keepdims=True) * table.sum(0, keepdims=True) / n
+        with np.errstate(divide="ignore", invalid="ignore"):
+            chi = float(
+                np.nansum((table - expected) ** 2 / np.where(expected > 0, expected, np.nan))
+            )
+        return math.sqrt(max(0.0, chi) / (n * denom_scale))
 
-    return stat
+    def batch(cells: FloatArray) -> FloatArray:
+        rows, n = cells.shape
+        offset = (np.arange(rows, dtype=np.int64) * m)[:, None]
+        tables = (
+            np.bincount((cells.astype(np.int64) + offset).ravel(), minlength=rows * m)
+            .reshape(rows, ka, kb)
+            .astype(np.float64)
+        )
+        expected = tables.sum(axis=2, keepdims=True) * tables.sum(axis=1, keepdims=True) / n
+        with np.errstate(divide="ignore", invalid="ignore"):
+            chi = np.nansum(
+                (tables - expected) ** 2 / np.where(expected > 0, expected, np.nan),
+                axis=(1, 2),
+            )
+        return np.asarray(np.sqrt(np.maximum(0.0, chi) / (n * denom_scale)), dtype=np.float64)
+
+    return stat, batch
 
 
 class CategoryAssociations(BaseAnalyzer):
@@ -1235,17 +1300,22 @@ class CategoryAssociations(BaseAnalyzer):
         expected = table.sum(1, keepdims=True) * table.sum(0, keepdims=True) / max(table.sum(), 1)
         chi = _chi2(a, b, ka, kb)
         v = math.sqrt(chi / (n * max(min(ka, kb) - 1, 1))) if n else 0.0
+        cell_codes = (a * kb + b).astype(np.float64)
+        if n > 12_000:
+            cell_codes = cell_codes[np.linspace(0, n - 1, 12_000).astype(int)]
+        v_stat, v_batch = _cramers_v_cells(ka, kb)
         ci = ctx.ledger.bootstrap(
             purpose=f"{purpose}:{cand.key}:cramers_v",
-            samples=[np.arange(n, dtype=np.float64)],
-            statistic=_cramers_v_idx(a, b, ka, kb),
+            samples=[cell_codes],
+            statistic=v_stat,
+            batch_statistic=v_batch,
             n_resamples=min(ctx.budget_settings.bootstrap_resamples, 1000),
             level=ctx.config.rigor.ci_level,
             method="percentile",
         )
         v_lo, v_hi = widen(v, ci.low, ci.high, deff)
-        v_lo = None if v_lo is None else max(0.0, v_lo)
-        v_hi = None if v_hi is None else min(1.0, v_hi)
+        v_lo = None if v_lo is None else min(1.0, max(0.0, v_lo))
+        v_hi = None if v_hi is None else min(1.0, max(0.0, v_hi))
         with np.errstate(divide="ignore", invalid="ignore"):
             resid = (table - expected) / np.sqrt(np.where(expected > 0, expected, np.nan))
         cells: list[dict[str, Any]] = []

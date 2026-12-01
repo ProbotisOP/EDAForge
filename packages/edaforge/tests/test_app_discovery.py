@@ -229,3 +229,21 @@ def test_independent_noise_produces_no_strong_findings(tmp_path: Path) -> None:
     assert not strong, strong
     assert view["searched"]
     assert sum(s["tested"] for s in view["searched"]) > 10  # it did search
+
+
+def test_widen_never_inverts_shifted_bootstrap_intervals() -> None:
+    from edaforge.discovery.base import widen
+    from edaforge.models import Effect
+
+    lo, hi = widen(0.020, 0.005, 0.015, deff=30.0)
+    assert lo is not None
+    assert hi is not None
+    assert lo <= 0.005 < 0.015 <= hi
+    eff = Effect(
+        measure="epsilon_squared",
+        estimate=0.020,
+        ci_low=min(1.0, max(0.0, lo)),
+        ci_high=min(1.0, max(0.0, hi)),
+    )
+    assert 0.0 <= (eff.ci_low or 0.0) <= (eff.ci_high or 0.0) <= 1.0
+

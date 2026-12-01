@@ -207,7 +207,10 @@ def spearman(x: FloatArray, y: FloatArray) -> tuple[float, float]:
     n = x.size
     if n < 4:
         return 0.0, 1.0
-    rho = float(np.corrcoef(rank(x), rank(y))[0, 1])
+    rx, ry = rank(x), rank(y)
+    if float(rx.std()) == 0 or float(ry.std()) == 0:
+        return 0.0, 1.0
+    rho = float(np.corrcoef(rx, ry)[0, 1])
     if not math.isfinite(rho):
         return 0.0, 1.0
     if abs(rho) >= 1.0:

@@ -154,7 +154,20 @@ def entity_codes(series: pl.Series) -> pl.Series:
 
 
 def _dense(codes: NDArray[Any]) -> tuple[IntArray, int]:
-    _, inverse = np.unique(codes, return_inverse=True)
+    arr = np.asarray(codes).ravel()
+    if arr.size == 0:
+        return arr.astype(np.int64), 0
+    if arr.dtype.kind in {"i", "u"}:
+        lo = int(arr.min())
+        hi = int(arr.max())
+        span = hi - lo + 1
+        if 0 < span <= max(4 * arr.size, 4096):
+            shifted = (arr - lo).astype(np.int64, copy=False)
+            present = np.zeros(span, dtype=np.bool_)
+            present[shifted] = True
+            ranks = np.cumsum(present, dtype=np.int64) - 1
+            return ranks[shifted], int(ranks[-1]) + 1
+    _, inverse = np.unique(arr, return_inverse=True)
     inv = inverse.astype(np.int64).ravel()
     return inv, int(inv.max()) + 1 if inv.size else 0
 
@@ -166,6 +179,25 @@ def weighted_cluster_size(codes: NDArray[Any]) -> float:
     inv, k = _dense(codes)
     sizes = np.bincount(inv, minlength=k).astype(np.float64)
     return float((sizes**2).sum() / sizes.sum())
+
+
+def _icc_dense(
+    v: FloatArray, inv: IntArray, g: int, sizes: FloatArray, n0: float
+) -> float:
+    n = v.size
+    sums = np.bincount(inv, weights=v, minlength=g)
+    means = sums / sizes
+    grand = float(v.mean())
+    ssb = float((sizes * (means - grand) ** 2).sum())
+    ssw = float(((v - means[inv]) ** 2).sum())
+    msb = ssb / (g - 1)
+    msw = ssw / (n - g)
+    if msw <= 1e-15 * max(msb, 1e-300):
+        return 1.0 if msb > 0 else 0.0
+    denominator = msb + (n0 - 1) * msw
+    if denominator <= 0:
+        return 0.0
+    return float(min(1.0, max(0.0, (msb - msw) / denominator)))
 
 
 def icc(values: FloatArray, codes: NDArray[Any]) -> float:
@@ -182,36 +214,30 @@ def icc(values: FloatArray, codes: NDArray[Any]) -> float:
     if g < 2 or g == n:
         return 0.0
     sizes = np.bincount(inv, minlength=g).astype(np.float64)
-    sums = np.bincount(inv, weights=v, minlength=g)
-    means = sums / sizes
-    grand = float(v.mean())
-    ssb = float((sizes * (means - grand) ** 2).sum())
-    ssw = float(((v - means[inv]) ** 2).sum())
-    msb = ssb / (g - 1)
-    msw = ssw / (n - g)
     n0 = (n - float((sizes**2).sum()) / n) / (g - 1)
-    if msw <= 1e-15 * max(msb, 1e-300):
-        return 1.0 if msb > 0 else 0.0
-    denominator = msb + (n0 - 1) * msw
-    if denominator <= 0:
-        return 0.0
-    return float(min(1.0, max(0.0, (msb - msw) / denominator)))
+    return _icc_dense(v, inv, g, sizes, n0)
 
 
 def icc_categorical(labels: NDArray[Any], codes: NDArray[Any]) -> float:
     """Variance-weighted mean ICC of the level indicators of a categorical column."""
     lab, k = _dense(np.asarray(labels))
-    if k < 2:
+    if k < 2 or lab.size < 3:
         return 0.0
+    inv, g = _dense(codes)
+    if g < 2 or g == lab.size:
+        return 0.0
+    sizes = np.bincount(inv, minlength=g).astype(np.float64)
+    n0 = (lab.size - float((sizes**2).sum()) / lab.size) / (g - 1)
+    counts = np.bincount(lab, minlength=k)
     total = 0.0
     weight = 0.0
     for level in range(k):
-        indicator = (lab == level).astype(np.float64)
-        p = float(indicator.mean())
+        p = float(counts[level]) / lab.size
         w = p * (1 - p)
         if p < 0.01 or w == 0:
             continue
-        total += w * icc(indicator, codes)
+        indicator = (lab == level).astype(np.float64)
+        total += w * _icc_dense(indicator, inv, g, sizes, n0)
         weight += w
     return total / weight if weight > 0 else 0.0
 

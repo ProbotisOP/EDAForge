@@ -153,10 +153,17 @@ def widen(
     estimate: float, low: float | None, high: float | None, deff: float
 ) -> tuple[float | None, float | None]:
     """An interval widened by ``sqrt(deff)`` around its estimate (design-effect correction)."""
-    if deff <= 1.0 + 1e-12 or low is None or high is None:
+    if low is None or high is None:
         return low, high
+    lo, hi = (low, high) if low <= high else (high, low)
+    if deff <= 1.0 + 1e-12:
+        return lo, hi
     scale = math.sqrt(deff)
-    return estimate - (estimate - low) * scale, estimate + (high - estimate) * scale
+    if lo <= estimate <= hi:
+        return estimate - (estimate - lo) * scale, estimate + (hi - estimate) * scale
+    mid = 0.5 * (lo + hi)
+    half = 0.5 * (hi - lo) * scale
+    return mid - half, mid + half
 
 
 def unit_rows(

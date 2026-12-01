@@ -239,7 +239,12 @@ class _Pipeline:
             screening_family = self.ledger.ids_since(start)
             q_screen = self.ledger.adjust(screening_family) if screening_family else {}
             candidates: list[Candidate] = []
-            for cand in sorted(screened, key=lambda c: c.key):
+            ordered_screened = sorted(screened, key=lambda c: c.key)
+            n_ref = sum(1 for c in ordered_screened if q_screen[c.hypothesis_id] <= self.rigor.screen_q)
+            ref_done = 0
+            ref_step = max(1, n_ref // 20)
+            label = str(getattr(analyzer, "label", "") or analyzer.name)
+            for cand in ordered_screened:
                 if q_screen[cand.hypothesis_id] > self.rigor.screen_q:
                     candidates.append(cand)
                     continue
@@ -252,6 +257,20 @@ class _Pipeline:
                     msg = f"{analyzer.name}.refine changed the identity or p-value of {cand.key}"
                     raise ContractViolation(msg)
                 candidates.append(refined)
+                ref_done += 1
+                if split != "cross_fit" and (ref_done == 1 or ref_done == n_ref or ref_done % ref_step == 0):
+                    self.events.emit(
+                        "progress",
+                        f"{label}: measuring {ref_done} of {n_ref} candidates",
+                        stage=split,
+                        data={
+                            "analyzer": analyzer.name,
+                            "label": label,
+                            "done": ref_done,
+                            "total": n_ref,
+                            "pass": f"{scope or split} · measuring",
+                        },
+                    )
             family = self.ledger.ids_since(start)
             q_values = self.ledger.adjust(family) if family else {}
             for cand in candidates:
@@ -313,11 +332,34 @@ class _Pipeline:
         self.ledger.freeze([s.gkey for s in promoted])
         sealed_frame = frame[sealed.unseal(self.ledger, reason="confirm the frozen candidate list")]
         drafts: dict[str, EvidenceDraft] = {}
+        totals: dict[str, int] = {}
+        for item in promoted:
+            totals[item.analyzer.name] = totals.get(item.analyzer.name, 0) + 1
+        seen: dict[str, int] = {}
         for item in promoted:
             ctx = self._ctx(item.analyzer, "confirmation", "", sealed_frame)
             draft = item.analyzer.confirm(item.candidate, sealed_frame, ctx)
             self._check_draft(item, draft, "confirmation")
             drafts[item.gkey] = draft
+            aname = item.analyzer.name
+            done = seen.get(aname, 0) + 1
+            seen[aname] = done
+            tot = totals[aname]
+            step = max(1, tot // 20)
+            if done == 1 or done == tot or done % step == 0:
+                label = str(getattr(item.analyzer, "label", "") or aname)
+                self.events.emit(
+                    "progress",
+                    f"{label}: confirmed {done} of {tot}",
+                    stage="confirmation",
+                    data={
+                        "analyzer": aname,
+                        "label": label,
+                        "done": done,
+                        "total": tot,
+                        "pass": "confirmation",
+                    },
+                )
         confirmation_ids = self.ledger.family_ids([], split="confirmation")
         q = self.ledger.adjust(confirmation_ids) if confirmation_ids else {}
         outcomes: dict[str, _Outcome] = {}
